@@ -4,6 +4,7 @@ from awsglue.utils import getResolvedOptions
 from awsglue.context import GlueContext
 from pyspark.context import SparkContext
 from pyspark.sql import functions as F
+from pyspark.sql.window import Window
 from datetime import datetime
 
 
@@ -51,8 +52,8 @@ print(f"Fecha de proceso: {fecha_proceso}")
 # de S3 y centraliza la gestion de metadatos.
 #
 # Predicate Pushdown:
-# Permite seleccionar solamente las particiones
-# correspondientes a la fecha de procesamiento.
+# Permite seleccionar las particiones correspondientes
+# a la fecha de procesamiento antes de leer sus archivos.
 
 predicado = f"fecha_carga = '{fecha_proceso}'"
 
@@ -61,7 +62,7 @@ print(f"Predicado de lectura: {predicado}")
 dyf_bronze = glueContext.create_dynamic_frame.from_catalog(
     database="db_lake_ventas",
     table_name="bronze_ventas",
-    push_down_predicate=predicado
+    push_down_predicate=predicado2
 )
 
 
@@ -71,7 +72,7 @@ dyf_bronze = glueContext.create_dynamic_frame.from_catalog(
 # Tecnologia: PySpark DataFrame.
 # Para que: Realizar transformaciones y validaciones.
 # Por que: Proporciona funciones nativas de Spark SQL,
-# operaciones de agrupacion y escritura sobre Iceberg.
+# funciones de ventana y operaciones sobre Iceberg.
 
 df_bronze = dyf_bronze.toDF()
 
@@ -98,6 +99,10 @@ if total_bronze == 0:
 # Para que: Crear una copia de los campos originales.
 # Por que: TRY_CAST puede convertir valores invalidos
 # en NULL y necesitamos conservarlos para su analisis.
+#
+# Lazy Evaluation:
+# En este punto Spark define las transformaciones,
+# pero todavia no procesa los registros.
 
 columnas_negocio = [
     "id_venta",
@@ -112,6 +117,7 @@ columnas_negocio = [
 df_transformado = df_bronze
 
 for columna in columnas_negocio:
+
     df_transformado = df_transformado.withColumn(
         f"{columna}_original",
         F.col(columna).cast("string")
@@ -124,7 +130,7 @@ for columna in columnas_negocio:
 # Tecnologia: PySpark y Spark SQL - TRY_CAST.
 # Para que: Convertir los campos al esquema Silver.
 # Por que: Permite manejar errores de conversion
-# devolviendo NULL sin detener todo el procesamiento.
+# devolviendo NULL sin detener el procesamiento.
 
 df_transformado = (
     df_transformado
@@ -235,24 +241,87 @@ df_transformado = df_transformado.withColumn(
 
 
 # =====================================================
-# 8. ALMACENAR DATAFRAME EN CACHE
+# 8. IDENTIFICAR REGISTROS DUPLICADOS
+# =====================================================
+# Tecnologia: PySpark Window Functions.
+# Para que: Contar las ocurrencias de cada id_venta.
+# Por que: Permite identificar duplicados sin reducir
+# el numero de registros ni perder sus columnas.
+#
+# Equivalente SQL:
+# COUNT(*) OVER (PARTITION BY id_venta)
+#
+# Politica de calidad:
+# Todos los registros que compartan una clave duplicada
+# seran enviados a cuarentena.
+# No se selecciona arbitrariamente un registro ganador.
+
+ventana = Window.partitionBy("id_venta")
+
+df_transformado = df_transformado.withColumn(
+    "total_por_id",
+    F.count("*").over(ventana)
+)
+
+
+# =====================================================
+# 9. INCORPORAR DUPLICADOS COMO MOTIVO DE RECHAZO
+# =====================================================
+# Tecnologia: PySpark - when y concat_ws.
+# Para que: Agregar ID_VENTA_DUPLICADO a los registros
+# que tengan mas de una ocurrencia de su clave.
+# Por que: Permite gestionar los duplicados como errores
+# de calidad sin detener la ejecucion del job.
+#
+# Se conservan los motivos de rechazo anteriores.
+
+df_transformado = df_transformado.withColumn(
+    "motivo_rechazo",
+
+    F.concat_ws(
+        " | ",
+
+        F.when(
+            F.col("motivo_rechazo") != "",
+            F.col("motivo_rechazo")
+        ),
+
+        F.when(
+            F.col("id_venta").isNotNull() &
+            (F.col("total_por_id") > 1),
+            "ID_VENTA_DUPLICADO"
+        )
+    )
+)
+
+# Eliminar columna auxiliar utilizada para el conteo.
+
+df_transformado = df_transformado.drop("total_por_id")
+
+
+# =====================================================
+# 10. ALMACENAR DATAFRAME EN CACHE
 # =====================================================
 # Tecnologia: Spark DataFrame - cache.
-# Para que: Reutilizar el resultado de las transformaciones.
-# Por que: El DataFrame sera utilizado varias veces
-# para conteos, validaciones y escrituras.
+# Para que: Reutilizar los resultados transformados.
+# Por que: Evita repetir conversiones, reglas de calidad
+# y operaciones de ventana en las acciones posteriores.
+#
+# Lazy Evaluation:
+# cache() no ejecuta inmediatamente las transformaciones.
+# La materializacion se realiza con la primera accion.
 
 df_transformado = df_transformado.cache()
 
 
 # =====================================================
-# 9. SEPARAR REGISTROS VALIDOS
+# 11. SEPARAR REGISTROS VALIDOS
 # =====================================================
 # Tecnologia: PySpark - filter y select.
 # Para que: Seleccionar los registros que cumplen
 # todas las reglas de calidad.
-# Por que: Solamente los datos validos deben ingresar
-# a la tabla silver_ventas.
+# Por que: Solamente los registros validos y sin
+# duplicados deben ingresar a silver_ventas.
 
 df_validos = (
     df_transformado
@@ -269,12 +338,15 @@ df_validos = (
 
 
 # =====================================================
-# 10. SEPARAR REGISTROS RECHAZADOS
+# 12. SEPARAR REGISTROS RECHAZADOS
 # =====================================================
 # Tecnologia: PySpark - filter, select y alias.
 # Para que: Recuperar los valores originales de los
 # registros que incumplen las reglas de calidad.
 # Por que: Facilita su analisis y posterior correccion.
+#
+# Incluye registros duplicados y registros que
+# incumplen otras reglas de calidad.
 
 df_rechazados = (
     df_transformado
@@ -296,17 +368,24 @@ df_rechazados = (
 
 
 # =====================================================
-# 11. VALIDAR CUADRE DE REGISTROS
+# 13. VALIDAR CUADRE DE REGISTROS
 # =====================================================
 # Tecnologia: PySpark y Python.
 # Para que: Comparar los registros de entrada
 # con los registros validos y rechazados.
-# Por que: Permite detectar inconsistencias durante
-# la clasificacion de los datos.
+# Por que: Garantiza que todos los registros de entrada
+# esten contabilizados en alguna de las dos salidas.
+#
+# El primer count() materializa df_transformado
+# en cache y ejecuta las transformaciones pendientes.
 
 total_validos = df_validos.count()
 
 total_rechazados = df_rechazados.count()
+
+print("======================================")
+print("RESUMEN DE CALIDAD DE DATOS")
+print("======================================")
 
 print("Registros Bronze:", total_bronze)
 print("Registros validos:", total_validos)
@@ -320,32 +399,22 @@ print("Cuadre de registros correcto")
 
 
 # =====================================================
-# 12. VALIDAR REGISTROS DUPLICADOS
+# 14. GENERAR RESUMEN DE RECHAZOS
 # =====================================================
-# Tecnologia: PySpark - groupBy, count y filter.
-# Para que: Validar la unicidad de la clave id_venta.
-# Por que: Multiples registros de origen pueden
-# generar conflictos durante el MERGE INTO.
-#
-# En esta version los duplicados detienen el job.
+# Tecnologia: PySpark - groupBy y count.
+# Para que: Obtener indicadores de calidad de datos.
+# Por que: Facilita el monitoreo del proceso mediante
+# los logs de CloudWatch.
 
-df_duplicados = (
-    df_validos.groupBy("id_venta")
-    .count()
-    .filter(F.col("count") > 1)
-)
+print("Resumen por motivo de rechazo:")
 
-if df_duplicados.count() > 0:
-
-    df_duplicados.show(truncate=False)
-
-    raise Exception(
-        "Se encontraron IDs de venta duplicados"
-    )
+df_rechazados.groupBy(
+    "motivo_rechazo"
+).count().show(truncate=False)
 
 
 # =====================================================
-# 13. CREAR VISTA TEMPORAL
+# 15. CREAR VISTA TEMPORAL
 # =====================================================
 # Tecnologia: Spark SQL.
 # Para que: Exponer el DataFrame como una vista SQL.
@@ -356,7 +425,7 @@ df_validos.createOrReplaceTempView("tmp_ventas")
 
 
 # =====================================================
-# 14. CARGAR REGISTROS VALIDOS
+# 16. CARGAR REGISTROS VALIDOS
 # =====================================================
 # Tecnologia: Spark SQL y Apache Iceberg.
 # Para que: Insertar ventas nuevas y actualizar
@@ -366,27 +435,36 @@ df_validos.createOrReplaceTempView("tmp_ventas")
 #
 # Iceberg proporciona propiedades transaccionales ACID
 # a nivel de tabla.
+#
+# Si todos los registros fueron rechazados,
+# no es necesario ejecutar el MERGE.
 
-spark.sql("""
-    MERGE INTO
-        glue_catalog.db_lake_ventas.silver_ventas AS tgt
+if total_validos > 0:
 
-    USING tmp_ventas AS src
+    spark.sql("""
+        MERGE INTO
+            glue_catalog.db_lake_ventas.silver_ventas AS tgt
 
-    ON tgt.id_venta = src.id_venta
+        USING tmp_ventas AS src
 
-    WHEN MATCHED THEN
-        UPDATE SET *
+        ON tgt.id_venta = src.id_venta
 
-    WHEN NOT MATCHED THEN
-        INSERT *
-""")
+        WHEN MATCHED THEN
+            UPDATE SET *
 
-print("Carga de registros validos finalizada")
+        WHEN NOT MATCHED THEN
+            INSERT *
+    """)
+
+    print("Carga de registros validos finalizada")
+
+else:
+
+    print("No existen registros validos para cargar")
 
 
 # =====================================================
-# 15. CARGAR REGISTROS RECHAZADOS
+# 17. CARGAR REGISTROS RECHAZADOS
 # =====================================================
 # Tecnologia: DataFrameWriterV2 y Apache Iceberg.
 # Para que: Almacenar los registros rechazados.
@@ -408,7 +486,7 @@ print("Carga de registros rechazados finalizada")
 
 
 # =====================================================
-# 16. VERIFICAR RESULTADOS
+# 18. VERIFICAR RESULTADOS
 # =====================================================
 # Tecnologia: Spark SQL.
 # Para que: Consultar los resultados almacenados
@@ -441,13 +519,15 @@ spark.sql("""
 
 
 # =====================================================
-# 17. LIBERAR RECURSOS
+# 19. LIBERAR RECURSOS
 # =====================================================
 # Tecnologia: PySpark - unpersist.
 # Para que: Liberar los recursos utilizados por el cache.
-# Por que: Evita mantener datos almacenados en cache
-# cuando ya no son necesarios.
+# Por que: Evita mantener datos almacenados en memoria
+# o disco cuando ya no son necesarios.
 
 df_transformado.unpersist()
 
+print("======================================")
 print("Carga Silver finalizada correctamente")
+print("======================================")
