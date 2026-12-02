@@ -1,0 +1,453 @@
+import sys
+
+from awsglue.utils import getResolvedOptions
+from awsglue.context import GlueContext
+from pyspark.context import SparkContext
+from pyspark.sql import functions as F
+from datetime import datetime
+
+
+# =====================================================
+# 1. INICIALIZAR CONTEXTOS GLUE Y SPARK
+# =====================================================
+# Tecnologia: SparkContext y GlueContext.
+# Para que: Inicializar el entorno de procesamiento.
+# Por que: Permite combinar las funcionalidades nativas
+# de AWS Glue con las capacidades de Apache Spark.
+
+sc = SparkContext.getOrCreate()
+
+glueContext = GlueContext(sc)
+
+spark = glueContext.spark_session
+
+
+# =====================================================
+# 2. RECIBIR PARAMETROS
+# =====================================================
+# Tecnologia: AWS Glue - getResolvedOptions.
+# Para que: Recibir la fecha de procesamiento.
+# Por que: Permite ejecutar y reprocesar diferentes
+# fechas sin modificar el codigo.
+
+args = getResolvedOptions(
+    sys.argv,
+    ["JOB_NAME", "FECHA_PROCESO"]
+)
+
+fecha_proceso = args["FECHA_PROCESO"]
+
+datetime.strptime(fecha_proceso, "%Y-%m-%d")
+
+print(f"Fecha de proceso: {fecha_proceso}")
+
+
+# =====================================================
+# 3. LEER BRONZE DESDE GLUE DATA CATALOG
+# =====================================================
+# Tecnologia: GlueContext y DynamicFrame.
+# Para que: Leer la tabla bronze_ventas desde el catalogo.
+# Por que: Desacopla el codigo de las rutas fisicas
+# de S3 y centraliza la gestion de metadatos.
+#
+# Predicate Pushdown:
+# Permite seleccionar solamente las particiones
+# correspondientes a la fecha de procesamiento.
+
+predicado = f"fecha_carga = '{fecha_proceso}'"
+
+print(f"Predicado de lectura: {predicado}")
+
+dyf_bronze = glueContext.create_dynamic_frame.from_catalog(
+    database="db_lake_ventas",
+    table_name="bronze_ventas",
+    push_down_predicate=predicado
+)
+
+
+# =====================================================
+# 4. CONVERTIR DYNAMICFRAME A DATAFRAME
+# =====================================================
+# Tecnologia: PySpark DataFrame.
+# Para que: Realizar transformaciones y validaciones.
+# Por que: Proporciona funciones nativas de Spark SQL,
+# operaciones de agrupacion y escritura sobre Iceberg.
+
+df_bronze = dyf_bronze.toDF()
+
+total_bronze = df_bronze.count()
+
+print("Registros Bronze:", total_bronze)
+
+df_bronze.printSchema()
+
+# Control preventivo para evitar procesar una fecha
+# sin datos o cuya particion no este registrada.
+
+if total_bronze == 0:
+    raise Exception(
+        f"No se encontraron registros Bronze "
+        f"para la fecha {fecha_proceso}"
+    )
+
+
+# =====================================================
+# 5. CONSERVAR VALORES ORIGINALES
+# =====================================================
+# Tecnologia: PySpark DataFrame - withColumn.
+# Para que: Crear una copia de los campos originales.
+# Por que: TRY_CAST puede convertir valores invalidos
+# en NULL y necesitamos conservarlos para su analisis.
+
+columnas_negocio = [
+    "id_venta",
+    "fecha_venta",
+    "id_cliente",
+    "id_producto",
+    "cantidad",
+    "precio_unitario",
+    "importe_venta"
+]
+
+df_transformado = df_bronze
+
+for columna in columnas_negocio:
+    df_transformado = df_transformado.withColumn(
+        f"{columna}_original",
+        F.col(columna).cast("string")
+    )
+
+
+# =====================================================
+# 6. TRANSFORMAR TIPOS DE DATOS
+# =====================================================
+# Tecnologia: PySpark y Spark SQL - TRY_CAST.
+# Para que: Convertir los campos al esquema Silver.
+# Por que: Permite manejar errores de conversion
+# devolviendo NULL sin detener todo el procesamiento.
+
+df_transformado = (
+    df_transformado
+
+    .withColumn(
+        "id_venta",
+        F.expr("try_cast(id_venta as BIGINT)")
+    )
+
+    .withColumn(
+        "fecha_venta",
+        F.expr("try_cast(fecha_venta as DATE)")
+    )
+
+    .withColumn(
+        "id_cliente",
+        F.expr("try_cast(id_cliente as BIGINT)")
+    )
+
+    .withColumn(
+        "id_producto",
+        F.expr("try_cast(id_producto as BIGINT)")
+    )
+
+    .withColumn(
+        "cantidad",
+        F.expr("try_cast(cantidad as INT)")
+    )
+
+    .withColumn(
+        "precio_unitario",
+        F.expr(
+            "try_cast(precio_unitario as DECIMAL(18,2))"
+        )
+    )
+
+    .withColumn(
+        "importe_venta",
+        F.expr(
+            "try_cast(importe_venta as DECIMAL(18,2))"
+        )
+    )
+
+    .withColumn(
+        "fecha_procesamiento",
+        F.current_timestamp()
+    )
+
+    .withColumn(
+        "fecha_carga",
+        F.lit(fecha_proceso).cast("date")
+    )
+)
+
+
+# =====================================================
+# 7. APLICAR REGLAS DE CALIDAD DE DATOS
+# =====================================================
+# Tecnologia: PySpark - when y concat_ws.
+# Para que: Identificar las reglas de calidad incumplidas.
+# Por que: Permite registrar multiples motivos de rechazo
+# para un mismo registro.
+
+df_transformado = df_transformado.withColumn(
+    "motivo_rechazo",
+
+    F.concat_ws(
+        " | ",
+
+        F.when(
+            F.col("id_venta").isNull(),
+            "ID_VENTA_INVALIDO"
+        ),
+
+        F.when(
+            F.col("fecha_venta").isNull(),
+            "FECHA_VENTA_INVALIDA"
+        ),
+
+        F.when(
+            F.col("id_cliente").isNull(),
+            "ID_CLIENTE_INVALIDO"
+        ),
+
+        F.when(
+            F.col("id_producto").isNull(),
+            "ID_PRODUCTO_INVALIDO"
+        ),
+
+        F.when(
+            F.col("cantidad").isNull() |
+            (F.col("cantidad") <= 0),
+            "CANTIDAD_INVALIDA"
+        ),
+
+        F.when(
+            F.col("precio_unitario").isNull() |
+            (F.col("precio_unitario") < 0),
+            "PRECIO_INVALIDO"
+        ),
+
+        F.when(
+            F.col("importe_venta").isNull(),
+            "IMPORTE_INVALIDO"
+        )
+    )
+)
+
+
+# =====================================================
+# 8. ALMACENAR DATAFRAME EN CACHE
+# =====================================================
+# Tecnologia: Spark DataFrame - cache.
+# Para que: Reutilizar el resultado de las transformaciones.
+# Por que: El DataFrame sera utilizado varias veces
+# para conteos, validaciones y escrituras.
+
+df_transformado = df_transformado.cache()
+
+
+# =====================================================
+# 9. SEPARAR REGISTROS VALIDOS
+# =====================================================
+# Tecnologia: PySpark - filter y select.
+# Para que: Seleccionar los registros que cumplen
+# todas las reglas de calidad.
+# Por que: Solamente los datos validos deben ingresar
+# a la tabla silver_ventas.
+
+df_validos = (
+    df_transformado
+
+    .filter(F.col("motivo_rechazo") == "")
+
+    .select(
+        *columnas_negocio,
+        "fecha_procesamiento",
+        "archivo_origen",
+        "fecha_carga"
+    )
+)
+
+
+# =====================================================
+# 10. SEPARAR REGISTROS RECHAZADOS
+# =====================================================
+# Tecnologia: PySpark - filter, select y alias.
+# Para que: Recuperar los valores originales de los
+# registros que incumplen las reglas de calidad.
+# Por que: Facilita su analisis y posterior correccion.
+
+df_rechazados = (
+    df_transformado
+
+    .filter(F.col("motivo_rechazo") != "")
+
+    .select(
+        *[
+            F.col(f"{columna}_original").alias(columna)
+            for columna in columnas_negocio
+        ],
+
+        "motivo_rechazo",
+        "fecha_procesamiento",
+        "archivo_origen",
+        "fecha_carga"
+    )
+)
+
+
+# =====================================================
+# 11. VALIDAR CUADRE DE REGISTROS
+# =====================================================
+# Tecnologia: PySpark y Python.
+# Para que: Comparar los registros de entrada
+# con los registros validos y rechazados.
+# Por que: Permite detectar inconsistencias durante
+# la clasificacion de los datos.
+
+total_validos = df_validos.count()
+
+total_rechazados = df_rechazados.count()
+
+print("Registros Bronze:", total_bronze)
+print("Registros validos:", total_validos)
+print("Registros rechazados:", total_rechazados)
+
+if total_bronze != total_validos + total_rechazados:
+
+    raise Exception("Error en el cuadre de registros")
+
+print("Cuadre de registros correcto")
+
+
+# =====================================================
+# 12. VALIDAR REGISTROS DUPLICADOS
+# =====================================================
+# Tecnologia: PySpark - groupBy, count y filter.
+# Para que: Validar la unicidad de la clave id_venta.
+# Por que: Multiples registros de origen pueden
+# generar conflictos durante el MERGE INTO.
+#
+# En esta version los duplicados detienen el job.
+
+df_duplicados = (
+    df_validos.groupBy("id_venta")
+    .count()
+    .filter(F.col("count") > 1)
+)
+
+if df_duplicados.count() > 0:
+
+    df_duplicados.show(truncate=False)
+
+    raise Exception(
+        "Se encontraron IDs de venta duplicados"
+    )
+
+
+# =====================================================
+# 13. CREAR VISTA TEMPORAL
+# =====================================================
+# Tecnologia: Spark SQL.
+# Para que: Exponer el DataFrame como una vista SQL.
+# Por que: Facilita el uso de MERGE INTO mediante
+# sentencias SQL sobre Apache Iceberg.
+
+df_validos.createOrReplaceTempView("tmp_ventas")
+
+
+# =====================================================
+# 14. CARGAR REGISTROS VALIDOS
+# =====================================================
+# Tecnologia: Spark SQL y Apache Iceberg.
+# Para que: Insertar ventas nuevas y actualizar
+# ventas existentes mediante MERGE INTO.
+# Por que: Facilita las cargas incrementales,
+# los reprocesamientos y la idempotencia logica.
+#
+# Iceberg proporciona propiedades transaccionales ACID
+# a nivel de tabla.
+
+spark.sql("""
+    MERGE INTO
+        glue_catalog.db_lake_ventas.silver_ventas AS tgt
+
+    USING tmp_ventas AS src
+
+    ON tgt.id_venta = src.id_venta
+
+    WHEN MATCHED THEN
+        UPDATE SET *
+
+    WHEN NOT MATCHED THEN
+        INSERT *
+""")
+
+print("Carga de registros validos finalizada")
+
+
+# =====================================================
+# 15. CARGAR REGISTROS RECHAZADOS
+# =====================================================
+# Tecnologia: DataFrameWriterV2 y Apache Iceberg.
+# Para que: Almacenar los registros rechazados.
+# Por que: OVERWRITE por fecha permite reemplazar
+# los rechazos de una fecha sin acumular duplicados.
+#
+# Se ejecuta incluso cuando no existen rechazos,
+# para eliminar posibles rechazos de cargas anteriores.
+
+df_rechazados.writeTo(
+    "glue_catalog.db_lake_ventas.silver_ventas_rechazos"
+
+).overwrite(
+    F.col("fecha_carga") ==
+    F.lit(fecha_proceso).cast("date")
+)
+
+print("Carga de registros rechazados finalizada")
+
+
+# =====================================================
+# 16. VERIFICAR RESULTADOS
+# =====================================================
+# Tecnologia: Spark SQL.
+# Para que: Consultar los resultados almacenados
+# en las tablas Iceberg.
+# Por que: Permite realizar controles posteriores
+# a la carga y registrar resultados en CloudWatch.
+
+print("Resumen de registros Silver:")
+
+spark.sql("""
+    SELECT
+        fecha_carga,
+        COUNT(*) AS total_registros
+    FROM glue_catalog.db_lake_ventas.silver_ventas
+    GROUP BY fecha_carga
+    ORDER BY fecha_carga
+""").show(truncate=False)
+
+
+print("Resumen de registros rechazados:")
+
+spark.sql("""
+    SELECT
+        fecha_carga,
+        COUNT(*) AS total_rechazos
+    FROM glue_catalog.db_lake_ventas.silver_ventas_rechazos
+    GROUP BY fecha_carga
+    ORDER BY fecha_carga
+""").show(truncate=False)
+
+
+# =====================================================
+# 17. LIBERAR RECURSOS
+# =====================================================
+# Tecnologia: PySpark - unpersist.
+# Para que: Liberar los recursos utilizados por el cache.
+# Por que: Evita mantener datos almacenados en cache
+# cuando ya no son necesarios.
+
+df_transformado.unpersist()
+
+print("Carga Silver finalizada correctamente")
