@@ -114,7 +114,9 @@ df_fact = (
 # El cache se materializa con la primera accion que
 # requiere los datos de df_fact.
 
-df_fact = df_fact.cache()
+###df_fact = df_fact.cache()
+
+df_fact = df_fact.localCheckpoint(eager=True)
 
 
 # ==========================================================
