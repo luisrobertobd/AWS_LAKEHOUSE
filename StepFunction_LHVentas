@@ -1,0 +1,41 @@
+{
+  "StartAt": "Bronze",
+  "States": {
+    "Bronze": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "JOB_BRONZE_VENTAS",
+        "Arguments": {
+          "--FECHA_PROCESO.$": "$.fecha_proceso"
+        }
+      },
+      "ResultPath": "$.bronze",
+      "Next": "Silver"
+    },
+    "Silver": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "JOB_SILVER_VENTAS",
+        "Arguments": {
+          "--FECHA_PROCESO.$": "$.fecha_proceso"
+        }
+      },
+      "ResultPath": "$.silver",
+      "Next": "Gold"
+    },
+    "Gold": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "JOB_GOLD_VENTAS",
+        "Arguments": {
+          "--FECHA_PROCESO.$": "$.fecha_proceso"
+        }
+      },
+      "ResultPath": "$.gold",
+      "End": true
+    }
+  }
+}
